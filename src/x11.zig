@@ -188,8 +188,14 @@ pub const Conn = struct {
             if (p[0].revents == 0) break;
             if (p[0].revents & sys.POLL.IN == 0) return error.Closed;
             try c.need(c.rbuf.items.len - c.rpos + 1);
-            _ = try c.parse(null);
+            try c.queueBufferedEvents();
         }
+        try c.queueBufferedEvents();
+    }
+
+    /// Queues events left in the read buffer after the last reply.
+    /// Call only when every expected reply has been read.
+    pub fn queueBufferedEvents(c: *Conn) Error!void {
         _ = try c.parse(null);
     }
 
@@ -646,4 +652,26 @@ test "put and get" {
     try std.testing.expectEqual(@as(u32, 0x01020304), get32(&b, 0));
     put16(b[4..], 0xfffe);
     try std.testing.expectEqual(@as(i16, -2), geti16(&b, 4));
+}
+
+test "events buffered after a reply can be queued without another socket read" {
+    var c: Conn = .{ .gpa = std.testing.allocator, .fd = -1 };
+    defer c.rbuf.deinit(c.gpa);
+    defer c.events.deinit(c.gpa);
+
+    var reply: [32]u8 = @splat(0);
+    reply[0] = 1;
+    put16(reply[2..], 42);
+    var event: [32]u8 = @splat(0);
+    event[0] = PropertyNotify;
+    put32(event[4..], 123);
+    try c.rbuf.appendSlice(c.gpa, &reply);
+    try c.rbuf.appendSlice(c.gpa, &event);
+
+    try std.testing.expectEqualSlices(u8, &reply, (try c.reply(42)));
+    try std.testing.expect(!c.hasEvents());
+    try c.queueBufferedEvents();
+    try std.testing.expect(c.hasEvents());
+    try std.testing.expectEqual(event, c.nextEvent().?);
+    try std.testing.expect(!c.hasEvents());
 }
