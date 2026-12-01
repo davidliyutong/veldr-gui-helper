@@ -10,6 +10,8 @@ const sys = @import("sys.zig");
 const x11 = @import("x11.zig");
 const proto = @import("proto.zig");
 const png = @import("png.zig");
+const Clipboard = @import("clipboard.zig").Clipboard;
+const Keymap = @import("keymap.zig").Keymap;
 
 pub const Rect = struct {
     x: i32 = 0,
@@ -88,6 +90,9 @@ pub const WM = struct {
     shm: x11.Ext = .{},
     res: x11.Ext = .{},
     check_win: u32 = 0,
+    clipboard: Clipboard = undefined,
+    keymap: Keymap = .{},
+    keymap_changed: bool = false,
     atoms: Atoms = .{},
     wins: std.AutoHashMapUnmanaged(u32, *Managed) = .empty,
     layers: std.AutoHashMapUnmanaged(u32, *Layer) = .empty,
@@ -143,6 +148,8 @@ pub const WM = struct {
         try x.xfixesSelectCursorInput(wm.xfixes, x.root);
         wm.check_win = x.newId();
         try x.check(try x.createInputOnly(wm.check_win, x.root));
+        wm.clipboard = try Clipboard.init(x, out, wm.xfixes, wm.check_win, wm.atoms.UTF8_STRING);
+        _ = try wm.keymap.refresh(x);
         for ([_]u32{ x.root, wm.check_win }) |w| try wm.setWindows(w, wm.atoms._NET_SUPPORTING_WM_CHECK, &.{wm.check_win});
         try x.changeProperty(wm.check_win, wm.atoms._NET_WM_NAME, wm.atoms.UTF8_STRING, 8, name);
         var supported: [6 * 4]u8 = undefined;
@@ -150,6 +157,42 @@ pub const WM = struct {
         try x.changeProperty(x.root, wm.atoms._NET_SUPPORTED, x11.ATOM, 32, &supported);
         try x.flush();
         return wm;
+    }
+
+    pub fn ready(wm: *WM) x11.Error!void {
+        const at = try wm.out.begin(.ready);
+        try wm.out.int(u8, @intFromBool(wm.shm.present));
+        try wm.out.int(u16, wm.x.width);
+        try wm.out.int(u16, wm.x.height);
+        const caps = proto.Cap.clipboard | if (wm.keymap.len != 0) proto.Cap.unicode_keymap else 0;
+        try wm.out.int(u32, caps);
+        try wm.writeKeycodes();
+        wm.out.finish(at);
+    }
+
+    fn writeKeycodes(wm: *WM) x11.Error!void {
+        try wm.out.int(u8, @intCast(wm.keymap.len));
+        try wm.out.bytes(wm.keymap.available());
+    }
+
+    pub fn handleEvents(wm: *WM) !void {
+        while (wm.x.nextEvent()) |ev| try wm.handle(&ev);
+        if (!wm.keymap_changed) return;
+        wm.keymap_changed = false;
+        const had_unicode = wm.keymap.len != 0;
+        if (!try wm.keymap.refresh(wm.x)) return;
+        // Ready also publishes capability changes after startup.
+        if (had_unicode != (wm.keymap.len != 0)) return wm.ready();
+        const at = try wm.out.begin(.keymap_reset);
+        try wm.writeKeycodes();
+        wm.out.finish(at);
+    }
+
+    pub fn restoreInput(wm: *WM) void {
+        wm.releaseAll() catch {};
+        wm.keymap.restore(wm.x) catch {};
+        // The reply fences the releases and remaps before the connection closes.
+        _ = wm.x.focusedWindow() catch {};
     }
 
     fn setWindows(wm: *WM, w: u32, prop: x11.Atom, ids: []const u32) Error!void {
@@ -181,7 +224,7 @@ pub const WM = struct {
         }
     }
 
-    pub fn handle(wm: *WM, ev: *const [32]u8) !void {
+    fn handle(wm: *WM, ev: *const [32]u8) !void {
         const t = ev[0] & 0x7f;
         switch (t) {
             x11.MapRequest => try wm.manage(x11.get32(ev, 8)),
@@ -193,6 +236,7 @@ pub const WM = struct {
             x11.UnmapNotify, x11.DestroyNotify => try wm.forget(x11.get32(ev, 8)),
             x11.ConfigureNotify => try wm.configured(ev),
             x11.PropertyNotify => {
+                try wm.clipboard.propertyNotify(ev);
                 const w = x11.get32(ev, 4);
                 const atom = x11.get32(ev, 8);
                 if (wm.wins.get(w)) |m| if (atom == x11.WM_NAME or atom == wm.atoms._NET_WM_NAME) {
@@ -204,6 +248,13 @@ pub const WM = struct {
                     }
                 };
             },
+            x11.SelectionRequest => try wm.clipboard.serve(ev),
+            x11.SelectionClear => try wm.clipboard.clear(ev),
+            x11.SelectionNotify => try wm.clipboard.receivedNotify(ev),
+            // MappingModifier (0), MappingKeyboard (1), but no pointer changes.
+            x11.MappingNotify => if (ev[0] & 0x80 == 0 and ev[4] <= 1) {
+                wm.keymap_changed = true;
+            },
             else => {
                 if (wm.damage.present and t == wm.damage.event) {
                     const d = x11.get32(ev, 4);
@@ -212,6 +263,8 @@ pub const WM = struct {
                         const g = try wm.damaged.getOrPut(wm.gpa, d);
                         g.value_ptr.* = if (g.found_existing) g.value_ptr.join(r) else r;
                     }
+                } else if (t == wm.xfixes.event) {
+                    try wm.clipboard.changed(ev);
                 } else if (t == wm.xfixes.event + 1) {
                     const serial = x11.get32(ev, 8);
                     if (serial != wm.cursor) {
@@ -583,13 +636,17 @@ pub const WM = struct {
                 }
             },
             .key => |k| if (wm.wins.get(k.win)) |_| {
-                if (k.keycode >= 8) {
+                const release_held = !k.down and wm.keys[k.keycode];
+                if (k.keycode >= wm.x.min_keycode and k.keycode <= wm.x.max_keycode and (release_held or wm.keymap.accepts(k.keycode))) {
                     // Programs can move the focus themselves; a key goes to
                     // the window it was typed for.
                     if (k.down and !try wm.hasFocus(k.win)) try wm.focus(k.win, wm.wins.get(k.win).?);
                     try wm.fake(k.down, true, k.keycode);
                 }
             },
+            .clipboard_set => |c| try wm.clipboard.set(c.seq, c.text),
+            .clipboard_request => |seq| try wm.clipboard.request(seq),
+            .keysym_map => |k| try wm.keymap.map(wm.x, k.keycode, k.keysym),
             else => {},
         }
     }

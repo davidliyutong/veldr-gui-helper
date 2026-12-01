@@ -120,19 +120,15 @@ const max_backlog = 256 << 20;
 
 fn windowManager(a: Args, envp: [*:null]const ?[*:0]const u8) !void {
     const x = try connect(a);
+    defer x.destroy();
     var out: proto.Writer = .{ .gpa = gpa };
     const wm = try wmod.WM.init(gpa, x, &out, a.hc_socket, a.name);
+    defer wm.restoreInput();
     var cap = try capture.Capture.init(gpa, wm, envp);
     defer cap.deinit();
     try wm.adopt();
     try wm.sendCursor();
-    {
-        const at = try out.begin(.ready);
-        try out.int(u8, @intFromBool(wm.shm.present));
-        try out.int(u16, x.width);
-        try out.int(u16, x.height);
-        out.finish(at);
-    }
+    try wm.ready();
     try sys.setNonblock(0);
     try sys.setNonblock(1);
     var in: proto.Reader = .{};
@@ -142,7 +138,8 @@ fn windowManager(a: Args, envp: [*:null]const ?[*:0]const u8) !void {
     var stdin_open = true;
     while (true) {
         try x.flush();
-        while (x.nextEvent()) |ev| try wm.handle(&ev);
+        try wm.handleEvents();
+        try wm.clipboard.expire();
         try x.flush();
         // Damage waits while the node reads slowly: it is a union.
         if (out.pending() < 1 << 20) try wm.reportDamage();
@@ -157,7 +154,7 @@ fn windowManager(a: Args, envp: [*:null]const ?[*:0]const u8) !void {
         };
         // Events read while waiting for a reply (a capture, a window's
         // properties) are handled without waiting for more to arrive.
-        _ = try sys.poll(&fds, if (x.hasEvents()) 0 else -1);
+        _ = try sys.poll(&fds, if (x.hasEvents()) 0 else wm.clipboard.pollTimeout());
         if (fds[0].revents != 0) x.drain() catch |e| {
             if (e == error.Closed) {
                 wmod.log("gui-wm: the display ended", .{});
@@ -172,6 +169,7 @@ fn windowManager(a: Args, envp: [*:null]const ?[*:0]const u8) !void {
             }
         }
         if (fds[1].revents != 0) {
+            try wm.handleEvents();
             in.compact();
             try in.buf.ensureUnusedCapacity(gpa, 64 << 10);
             const free = in.buf.allocatedSlice()[in.buf.items.len..];
@@ -214,6 +212,8 @@ test {
     _ = @import("jpeg.zig");
     _ = @import("png.zig");
     _ = @import("wm.zig");
+    _ = @import("clipboard.zig");
+    _ = @import("keymap.zig");
     _ = @import("video.zig");
     _ = @import("keep.zig");
     _ = @import("wl.zig");

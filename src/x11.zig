@@ -60,7 +60,11 @@ pub const MapRequest = 20;
 pub const ConfigureNotify = 22;
 pub const ConfigureRequest = 23;
 pub const PropertyNotify = 28;
+pub const SelectionClear = 29;
+pub const SelectionRequest = 30;
+pub const SelectionNotify = 31;
 pub const ClientMessage = 33;
+pub const MappingNotify = 34;
 pub const GenericEvent = 35;
 
 // ConfigureWindow's value mask.
@@ -94,6 +98,8 @@ pub const Conn = struct {
     root_visual: u32 = 0,
     width: u16 = 0,
     height: u16 = 0,
+    min_keycode: u8 = 0,
+    max_keycode: u8 = 0,
     id_base: u32 = 0,
     id_mask: u32 = 0,
     next_id: u32 = 0,
@@ -128,6 +134,8 @@ pub const Conn = struct {
         c.id_mask = get32(s, 16);
         const vendor = get16(s, 24);
         c.max_req = get16(s, 26);
+        c.min_keycode = s[34];
+        c.max_keycode = s[35];
         const nformats: usize = s[29];
         var off: usize = 40 + pad4(vendor) + nformats * 8;
         if (s[28] == 0 or off + 40 > s.len) return error.Protocol;
@@ -318,6 +326,11 @@ pub const Conn = struct {
         put32(b[4..], w);
     }
 
+    pub fn destroyWindow(c: *Conn, w: Window) Error!void {
+        const b = try c.begin(4, 0, 8);
+        put32(b[4..], w);
+    }
+
     /// ConfigureWindow with values in the order of their mask bits.
     pub fn configureWindow(c: *Conn, w: Window, mask: u16, values: []const u32) Error!void {
         const b = try c.begin(12, 0, 12 + 4 * values.len);
@@ -361,21 +374,51 @@ pub const Conn = struct {
 
     /// The value of a property, at most 64 KiB, copied into out.
     pub fn getProperty(c: *Conn, w: Window, prop: Atom, typ: Atom, out: *std.ArrayList(u8)) Error!void {
-        const b = try c.begin(20, 0, 24);
-        put32(b[4..], w);
-        put32(b[8..], prop);
-        put32(b[12..], typ);
-        put32(b[16..], 0);
-        put32(b[20..], 16384);
         out.clearRetainingCapacity();
-        const r = c.reply(c.seq) catch |e| {
+        const property = c.readProperty(w, prop, typ, 64 << 10, false) catch |e| {
             if (e == error.XError) return;
             return e;
         };
+        try out.appendSlice(c.gpa, property.data);
+    }
+
+    pub const Property = struct { typ: Atom, format: u8, remaining: u32, data: []const u8 };
+
+    /// Reads at most max_bytes (rounded up to a whole word). The result
+    /// borrows the reply buffer until the next call on the connection.
+    pub fn readProperty(c: *Conn, w: Window, prop: Atom, typ: Atom, max_bytes: usize, delete: bool) Error!Property {
+        const b = try c.begin(20, @intFromBool(delete), 24);
+        put32(b[4..], w);
+        put32(b[8..], prop);
+        put32(b[12..], typ);
+        put32(b[20..], @intCast(pad4(max_bytes) / 4));
+        const r = try c.reply(c.seq);
         const format = r[1];
+        if (format != 0 and format != 8 and format != 16 and format != 32) return error.Protocol;
         const n: usize = @as(usize, get32(r, 16)) * (format / 8);
         if (32 + n > r.len) return error.Protocol;
-        try out.appendSlice(c.gpa, r[32 .. 32 + n]);
+        return .{ .typ = get32(r, 8), .format = format, .remaining = get32(r, 12), .data = r[32 .. 32 + n] };
+    }
+
+    pub fn setSelectionOwner(c: *Conn, selection: Atom, owner: Window) Error!void {
+        const b = try c.begin(22, 0, 16);
+        put32(b[4..], owner);
+        put32(b[8..], selection);
+    }
+
+    pub fn getSelectionOwner(c: *Conn, selection: Atom) Error!Window {
+        const b = try c.begin(23, 0, 8);
+        put32(b[4..], selection);
+        return get32(try c.reply(c.seq), 8);
+    }
+
+    pub fn convertSelection(c: *Conn, requestor: Window, selection: Atom, target: Atom, prop: Atom, time: u32) Error!void {
+        const b = try c.begin(24, 0, 24);
+        put32(b[4..], requestor);
+        put32(b[8..], selection);
+        put32(b[12..], target);
+        put32(b[16..], prop);
+        put32(b[20..], time);
     }
 
     pub fn sendEvent(c: *Conn, dest: Window, mask: u32, ev: *const [32]u8) Error!void {
@@ -403,6 +446,32 @@ pub const Conn = struct {
     pub fn killClient(c: *Conn, resource: u32) Error!void {
         const b = try c.begin(113, 0, 8);
         put32(b[4..], resource);
+    }
+
+    pub fn changeKeysym(c: *Conn, keycode: u8, sym: u32) Error!void {
+        const b = try c.begin(100, 1, 16);
+        b[4] = keycode;
+        b[5] = 2; // XKB levels 1 and 2 both emit the committed symbol.
+        put32(b[8..], sym);
+        put32(b[12..], sym);
+    }
+
+    pub fn keyboardMapping(c: *Conn, first: u8, count: u8) Error![]const u8 {
+        const b = try c.begin(101, 0, 8);
+        b[4] = first;
+        b[5] = count;
+        const r = try c.reply(c.seq);
+        if (r[1] == 0 or r.len != 32 + @as(usize, count) * r[1] * 4) return error.Protocol;
+        return r;
+    }
+
+    pub fn modifierKeys(c: *Conn) Error![256]bool {
+        _ = try c.begin(119, 0, 4);
+        const r = try c.reply(c.seq);
+        if (r.len != 32 + @as(usize, r[1]) * 8) return error.Protocol;
+        var used: [256]bool = @splat(false);
+        for (r[32..]) |code| used[code] = true;
+        return used;
     }
 
     /// GetImage of a ZPixmap; returns the sequence to wait for.
@@ -455,6 +524,14 @@ pub const Conn = struct {
         const b = try c.begin(e.major, 3, 12);
         put32(b[4..], w);
         put32(b[8..], 1); // DisplayCursor
+    }
+
+    pub fn xfixesSelectClipboard(c: *Conn, e: Ext, w: Window, selection: Atom) Error!u32 {
+        const b = try c.begin(e.major, 2, 16);
+        put32(b[4..], w);
+        put32(b[8..], selection);
+        put32(b[12..], 7); // SetSelectionOwner, SelectionWindowDestroy, SelectionClientClose
+        return c.seq;
     }
 
     pub fn xfixesGetCursorImage(c: *Conn, e: Ext) Error!u32 {

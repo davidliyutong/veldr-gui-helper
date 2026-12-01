@@ -8,6 +8,13 @@ const std = @import("std");
 
 /// The longest message the node may send.
 pub const max_in = 1 << 20;
+pub const max_clipboard = 48 << 10;
+pub const max_free_keycodes = 64;
+
+pub const Cap = struct {
+    pub const clipboard: u32 = 1 << 0;
+    pub const unicode_keymap: u32 = 1 << 1;
+};
 
 /// The node's messages.
 pub const In = enum(u8) {
@@ -21,11 +28,14 @@ pub const In = enum(u8) {
     capture = 8, // n u16, n jobs (Job)
     video_close = 9, // stream u32
     encoder = 10, // the encoder's path
+    clipboard_set = 11, // nonzero seq u32, len u32, UTF-8 bytes
+    clipboard_request = 12, // nonzero seq u32
+    keysym_map = 13, // keycode u8, keysym u32
 };
 
 /// The helper's messages.
 pub const Out = enum(u8) {
-    ready = 1, // shm u8, width u16, height u16
+    ready = 1, // shm u8, width u16, height u16, caps u32, nFree u8, keycodes
     window = 2, // id u32, w u16, h u16, pid u32, transient u32, title (u16 n, bytes), terminal (u16 n, bytes)
     gone = 3, // id u32
     layer = 4, // id u32, owner u32, x i32, y i32, w u16, h u16
@@ -34,6 +44,8 @@ pub const Out = enum(u8) {
     cursor = 7, // xhot u16, yhot u16, PNG
     frame = 8, // FrameHead, then name, codec (u8 n, bytes each) and coded w, h (u16) when started, error (u16 n, bytes), data
     batch_done = 9, // nothing
+    clipboard = 10, // seq u32 (0 for unsolicited changes), owner u32, len u32, UTF-8 bytes
+    keymap_reset = 11, // nFree u8, keycodes
 };
 
 pub const Enc = struct {
@@ -93,10 +105,19 @@ pub const Msg = union(In) {
     capture: []const u8, // the jobs, each checked by job()
     video_close: u32,
     encoder: []const u8,
+    clipboard_set: struct { seq: u32, text: []const u8 },
+    clipboard_request: u32,
+    keysym_map: struct { keycode: u8, keysym: u32 },
 };
 
 fn want(p: []const u8, n: usize) Error!void {
     if (p.len != n) return error.BadMessage;
+}
+
+fn textKeysym(sym: u32) bool {
+    if ((sym >= 0x20 and sym <= 0x7e) or (sym >= 0xa0 and sym <= 0xff)) return true;
+    if (sym == 0xff08 or sym == 0xff09 or sym == 0xff0d) return true; // BackSpace, Tab, Return
+    return (sym >= 0x01000100 and sym <= 0x0110ffff) and !(sym >= 0x0100d800 and sym <= 0x0100dfff);
 }
 
 /// Checks message t with payload p.
@@ -153,6 +174,24 @@ pub fn parse(t: u8, p: []const u8) Error!Msg {
         .encoder => {
             if (p.len == 0 or p.len > 4096 or p[0] != '/' or std.mem.indexOfScalar(u8, p, 0) != null) return error.BadMessage;
             return .{ .encoder = p };
+        },
+        .clipboard_set => {
+            if (p.len < 8 or p.len - 8 > max_clipboard or rd(u32, p, 4) != p.len - 8) return error.BadMessage;
+            const seq = rd(u32, p, 0);
+            if (seq == 0 or !std.unicode.utf8ValidateSlice(p[8..])) return error.BadMessage;
+            return .{ .clipboard_set = .{ .seq = seq, .text = p[8..] } };
+        },
+        .clipboard_request => {
+            try want(p, 4);
+            const seq = rd(u32, p, 0);
+            if (seq == 0) return error.BadMessage;
+            return .{ .clipboard_request = seq };
+        },
+        .keysym_map => {
+            try want(p, 5);
+            const keysym = rd(u32, p, 1);
+            if (p[0] < 8 or !textKeysym(keysym)) return error.BadMessage;
+            return .{ .keysym_map = .{ .keycode = p[0], .keysym = keysym } };
         },
     }
 }
@@ -294,6 +333,32 @@ fn jobBytes(j: Job) [job_len]u8 {
 }
 
 const testing = std.testing;
+
+test "clipboard commands bound UTF-8 and key mapping to text keysyms" {
+    const set = @intFromEnum(In.clipboard_set);
+    const frame = "\x11\x00\x00\x00\x03\x00\x00\x00你";
+    const clip = (try parse(set, frame)).clipboard_set;
+    try testing.expectEqual(@as(u32, 17), clip.seq);
+    try testing.expectEqualStrings("你", clip.text);
+    try testing.expectError(error.BadMessage, parse(set, frame[0 .. frame.len - 1]));
+    try testing.expectError(error.BadMessage, parse(set, "\x01\x00\x00\x00\x01\x00\x00\x00\xff"));
+    try testing.expectError(error.BadMessage, parse(set, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }));
+    var large: [8 + max_clipboard + 1]u8 = @splat('a');
+    std.mem.writeInt(u32, large[4..8], max_clipboard, .little);
+    try testing.expectEqual(max_clipboard, (try parse(set, large[0 .. large.len - 1])).clipboard_set.text.len);
+    std.mem.writeInt(u32, large[4..8], max_clipboard + 1, .little);
+    try testing.expectError(error.BadMessage, parse(set, &large));
+
+    const request = @intFromEnum(In.clipboard_request);
+    try testing.expectEqual(@as(u32, 17), (try parse(request, frame[0..4])).clipboard_request);
+    try testing.expectError(error.BadMessage, parse(request, &.{ 0, 0, 0, 0 }));
+    const map = @intFromEnum(In.keysym_map);
+    const key = (try parse(map, &.{ 200, 0x60, 0x4f, 0, 1 })).keysym_map;
+    try testing.expectEqual(@as(u8, 200), key.keycode);
+    try testing.expectEqual(@as(u32, 0x01004f60), key.keysym);
+    try testing.expectError(error.BadMessage, parse(map, &.{ 7, 0x60, 0x4f, 0, 1 }));
+    try testing.expectError(error.BadMessage, parse(map, &.{ 200, 0, 0xd8, 0, 1 }));
+}
 
 test "messages of the wrong length or kind are refused" {
     try testing.expectError(error.BadMessage, parse(0, ""));
